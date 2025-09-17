@@ -11,6 +11,9 @@
 (define-constant ERR_VOTING_ENDED (err u109))
 (define-constant ERR_ALREADY_VOTED (err u110))
 (define-constant ERR_MINIMUM_VOTES_NOT_MET (err u111))
+(define-constant ERR_INSURANCE_NOT_ACTIVE (err u112))
+(define-constant ERR_CLAIM_ALREADY_PROCESSED (err u113))
+(define-constant ERR_INVALID_COVERAGE_PERCENTAGE (err u114))
 
 (define-data-var next-loan-id uint u1)
 (define-data-var next-member-id uint u1)
@@ -18,6 +21,9 @@
 (define-data-var minimum-credit-score uint u50)
 (define-data-var base-interest-rate uint u500)
 (define-data-var voting-duration uint u1008)
+(define-data-var insurance-pool-balance uint u0)
+(define-data-var base-insurance-rate uint u300)
+(define-data-var max-coverage-percentage uint u80)
 
 (define-map members
     { member-id: uint }
@@ -78,6 +84,27 @@
         amount: uint,
         due-block: uint,
         paid: bool,
+    }
+)
+
+(define-map loan-insurance
+    { loan-id: uint }
+    {
+        insured: bool,
+        premium-paid: uint,
+        coverage-amount: uint,
+        coverage-percentage: uint,
+        premium-due-block: uint,
+    }
+)
+
+(define-map insurance-claims
+    { loan-id: uint }
+    {
+        claimed: bool,
+        claim-amount: uint,
+        claim-block: uint,
+        processed: bool,
     }
 )
 
@@ -634,5 +661,172 @@
             )
         )
         false
+    )
+)
+
+(define-read-only (calculate-insurance-premium
+        (loan-amount uint)
+        (coverage-percentage uint)
+        (credit-score uint)
+    )
+    (let (
+            (base-premium (/ (* loan-amount (var-get base-insurance-rate)) u10000))
+            (coverage-multiplier (/ (* coverage-percentage u100) u10000))
+            (risk-multiplier (if (>= credit-score u80)
+                u100
+                (if (>= credit-score u60)
+                    u150
+                    u200
+                )
+            ))
+        )
+        (/ (* base-premium coverage-multiplier risk-multiplier) u10000)
+    )
+)
+
+(define-read-only (get-loan-insurance (loan-id uint))
+    (map-get? loan-insurance { loan-id: loan-id })
+)
+
+(define-read-only (get-insurance-claim (loan-id uint))
+    (map-get? insurance-claims { loan-id: loan-id })
+)
+
+(define-read-only (get-insurance-pool-balance)
+    (var-get insurance-pool-balance)
+)
+
+(define-public (purchase-loan-insurance
+        (loan-id uint)
+        (coverage-percentage uint)
+    )
+    (let (
+            (sender tx-sender)
+            (loan-data (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+            (member-data (unwrap! (get-member-by-address sender) ERR_MEMBER_NOT_FOUND))
+            (loan-amount (get amount loan-data))
+            (credit-score (get credit-score member-data))
+            (coverage-amount (/ (* loan-amount coverage-percentage) u100))
+            (premium (calculate-insurance-premium loan-amount coverage-percentage
+                credit-score
+            ))
+            (premium-due-block (+ stacks-block-height u144))
+        )
+        (asserts! (is-eq sender (get borrower loan-data)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status loan-data) "pending") ERR_LOAN_NOT_ACTIVE)
+        (asserts!
+            (and (> coverage-percentage u0) (<= coverage-percentage (var-get max-coverage-percentage)))
+            ERR_INVALID_COVERAGE_PERCENTAGE
+        )
+        (asserts! (is-none (map-get? loan-insurance { loan-id: loan-id }))
+            ERR_LOAN_ALREADY_EXISTS
+        )
+
+        (try! (stx-transfer? premium sender (as-contract tx-sender)))
+
+        (map-set loan-insurance { loan-id: loan-id } {
+            insured: true,
+            premium-paid: premium,
+            coverage-amount: coverage-amount,
+            coverage-percentage: coverage-percentage,
+            premium-due-block: premium-due-block,
+        })
+
+        (var-set insurance-pool-balance
+            (+ (var-get insurance-pool-balance) premium)
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (file-insurance-claim (loan-id uint))
+    (let (
+            (sender tx-sender)
+            (loan-data (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+            (insurance-data (unwrap! (map-get? loan-insurance { loan-id: loan-id })
+                ERR_INSURANCE_NOT_ACTIVE
+            ))
+            (coverage-amount (get coverage-amount insurance-data))
+        )
+        (asserts! (is-eq sender (get borrower loan-data)) ERR_UNAUTHORIZED)
+        (asserts! (is-eq (get status loan-data) "defaulted") ERR_LOAN_NOT_ACTIVE)
+        (asserts! (get insured insurance-data) ERR_INSURANCE_NOT_ACTIVE)
+        (asserts! (is-none (map-get? insurance-claims { loan-id: loan-id }))
+            ERR_CLAIM_ALREADY_PROCESSED
+        )
+
+        (map-set insurance-claims { loan-id: loan-id } {
+            claimed: true,
+            claim-amount: coverage-amount,
+            claim-block: stacks-block-height,
+            processed: false,
+        })
+
+        (ok true)
+    )
+)
+
+(define-public (process-insurance-claim (loan-id uint))
+    (let (
+            (loan-data (unwrap! (map-get? loans { loan-id: loan-id }) ERR_LOAN_NOT_FOUND))
+            (insurance-data (unwrap! (map-get? loan-insurance { loan-id: loan-id })
+                ERR_INSURANCE_NOT_ACTIVE
+            ))
+            (claim-data (unwrap! (map-get? insurance-claims { loan-id: loan-id })
+                ERR_LOAN_NOT_FOUND
+            ))
+            (borrower (get borrower loan-data))
+            (coverage-amount (get coverage-amount insurance-data))
+            (available-pool (var-get insurance-pool-balance))
+        )
+        (asserts!
+            (or (is-eq tx-sender CONTRACT_OWNER) (is-eq tx-sender borrower))
+            ERR_UNAUTHORIZED
+        )
+        (asserts! (get claimed claim-data) ERR_LOAN_NOT_FOUND)
+        (asserts! (not (get processed claim-data)) ERR_CLAIM_ALREADY_PROCESSED)
+        (asserts! (>= available-pool coverage-amount) ERR_INSUFFICIENT_FUNDS)
+
+        (try! (as-contract (stx-transfer? coverage-amount tx-sender borrower)))
+
+        (map-set insurance-claims { loan-id: loan-id }
+            (merge claim-data { processed: true })
+        )
+
+        (var-set insurance-pool-balance (- available-pool coverage-amount))
+
+        (ok true)
+    )
+)
+
+(define-public (contribute-to-insurance-pool (amount uint))
+    (let ((sender tx-sender))
+        (asserts! (is-some (map-get? member-lookup { address: sender }))
+            ERR_MEMBER_NOT_FOUND
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+
+        (try! (stx-transfer? amount sender (as-contract tx-sender)))
+
+        (var-set insurance-pool-balance
+            (+ (var-get insurance-pool-balance) amount)
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (set-insurance-parameters
+        (new-base-rate uint)
+        (new-max-coverage uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (<= new-base-rate u1000) ERR_INVALID_AMOUNT)
+        (asserts! (<= new-max-coverage u100) ERR_INVALID_AMOUNT)
+        (var-set base-insurance-rate new-base-rate)
+        (var-set max-coverage-percentage new-max-coverage)
+        (ok true)
     )
 )
